@@ -342,49 +342,49 @@ def _get_configurations(customer, supplier, company):
 	}
 
 
-def _get_taxes(taxes_lines):
-	"""Organize item-wise tax data keyed by di_tax_type."""
+def _get_taxes(doc):
+	"""Organize tax data keyed by item row (idx) and di_tax_type.
+
+	ERPNext 16 keeps the tax of each item row in the "Item Wise Tax Detail" child
+	table instead of the JSON field "item_wise_tax_detail" on the tax row. That table
+	is only filled in on_update, so before_submit has to read the rows that
+	calculate_taxes_and_totals keeps on the document.
+	"""
 	itemised_tax = {}
 
-	for tax in taxes_lines:
-		item_tax_map = json.loads(tax.get("item_wise_tax_detail") or "{}")
-		if not item_tax_map:
+	for item_idx, tax_type, rate, amount in _iter_item_wise_taxes(doc):
+		if not item_idx or not tax_type:
 			continue
 
-		tax_type_key = tax.get("di_tax_type") or ""
-		if not tax_type_key:
-			continue
-
-		for item_code, tax_data in item_tax_map.items():
-			tax_rate = 0.0
-			tax_amount = 0.0
-
-			if isinstance(tax_data, list):
-				tax_rate = flt(tax_data[0])
-				tax_amount = flt(tax_data[1])
-			else:
-				tax_rate = flt(tax_data)
-
-			if item_code not in itemised_tax:
-				itemised_tax[item_code] = {}
-
-			itemised_tax[item_code][tax_type_key] = {
-				"percentage": tax_rate,
-				"amount": tax_amount,
-			}
+		tax = itemised_tax.setdefault(item_idx, {}).setdefault(tax_type, {"percentage": 0.0, "amount": 0.0})
+		tax["percentage"] += flt(rate)
+		tax["amount"] += flt(amount)
 
 	return itemised_tax
 
 
+def _iter_item_wise_taxes(doc):
+	"""Yield (item idx, di_tax_type, rate, amount in company currency)."""
+	calculated = doc.get("_item_wise_tax_details")
+	if calculated:
+		for row in calculated:
+			yield row.item.get("idx"), row.tax.get("di_tax_type"), row.rate, row.amount
+		return
+
+	item_idx = {item.name: item.idx for item in doc.items}
+	tax_types = {tax.name: tax.get("di_tax_type") for tax in doc.taxes}
+	for row in doc.get("item_wise_tax_details") or []:
+		yield item_idx.get(row.item_row), tax_types.get(row.tax_row), row.rate, row.amount
+
+
 def _build_invoice_items(doc):
 	"""Transform invoice line items to FBR DI format."""
-	item_taxes = _get_taxes(doc.taxes)
+	item_taxes = _get_taxes(doc)
 	invoice_items = []
 	conversion_rate = _as_decimal(doc.get("conversion_rate") or 1)
 
 	for line in doc.items:
-		item_code = line.get("item_code")
-		tax_data = item_taxes.get(item_code, {})
+		tax_data = item_taxes.get(line.get("idx"), {})
 		gst = tax_data.get("Sales Tax", {"percentage": 0.0, "amount": 0.0})
 		further_tax = tax_data.get("Further Tax", {"percentage": 0.0, "amount": 0.0})
 		extra_tax = tax_data.get("Extra Tax", {"percentage": 0.0, "amount": 0.0})
